@@ -1,0 +1,2 @@
+{ "name": "vulnerable-app-fixture", "version": "0.0.1", "private": true,
+  "dependencies": { "express": "4.17.1", "mysql": "2.18.1" } }
