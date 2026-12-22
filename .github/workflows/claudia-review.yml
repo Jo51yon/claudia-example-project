@@ -1,0 +1,134 @@
+name: Claudia repo review
+
+# The Claudia baseline review of this repository (claudia-repo-adoption-assessment, owner 2026-11-02). It runs here, on this
+# repository's own Actions minutes, with deterministic scanners only: no AI model reads the code and no AI tokens are used.
+# Findings go to Claudia, which raises remediation tasks on this project's ledger and emails a Sicoru-styled PDF report to the
+# project admin. Claudia knows this run by its GitHub OIDC token (repository claim); no secret is stored in this repository.
+#
+# When it runs:
+#   - on the pull request that installs or changes this workflow (the review Claudia starts when a repo is connected);
+#   - on demand: Run review on the project page in Claudia dispatches it;
+#   - on every push to main: Claudia's preflight says whether the plan includes re-review on promotion (paid plans) and
+#     the job stops before scanning when it does not, so a Free plan spends no minutes on it.
+
+on:
+  pull_request:
+    paths: [".github/workflows/claudia-review.yml", ".claudia/review/**"]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      review_id: { description: "Claudia review id (set by Claudia)", required: false, default: "" }
+      trigger: { description: "connect | manual | promotion", required: false, default: "manual" }
+      dry_run: { description: "Build the report but do not email it", required: false, default: "false" }
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: claudia-review-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLAUDIA_URL: https://ujjisckqspndzyasptni.supabase.co/functions/v1/claudia-review
+  TRIGGER: ${{ github.event_name == 'push' && 'promotion' || github.event_name == 'pull_request' && 'connect' || inputs.trigger || 'manual' }}
+
+jobs:
+  review:
+    # A fork's pull request has no OIDC token, so it cannot report to Claudia.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - name: Claudia identity (GitHub OIDC)
+        id: oidc
+        run: |
+          tok=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=claudia-review" | python3 -c "import sys,json;print(json.load(sys.stdin)['value'])")
+          echo "::add-mask::$tok"
+          echo "token=$tok" >> "$GITHUB_OUTPUT"
+
+      - name: Preflight (does this plan review on this trigger?)
+        id: pre
+        env: { OIDC: "${{ steps.oidc.outputs.token }}" }
+        run: |
+          r=$(curl -sS -X POST "$CLAUDIA_URL/preflight" -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' \
+                -d "{\"trigger\":\"$TRIGGER\"}")
+          echo "$r"
+          run=$(echo "$r" | python3 -c "import sys,json;print(str(json.load(sys.stdin).get('run', False)).lower())" 2>/dev/null || echo false)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Secrets over the whole history (gitleaks, redacted)
+        if: steps.pre.outputs.run == 'true'
+        run: |
+          mkdir -p .claudia-out
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 detect --source /repo --redact \
+            --report-format json --report-path /repo/.claudia-out/gitleaks.json --exit-code 0 || echo "gitleaks did not run"
+
+      - name: Known-vulnerable dependencies (osv-scanner)
+        if: steps.pre.outputs.run == 'true'
+        run: docker run --rm -v "$PWD:/src" ghcr.io/google/osv-scanner:v1.9.2 --format json -r /src > .claudia-out/osv.json || true
+
+      - name: Code security patterns (semgrep, open-source rules)
+        if: steps.pre.outputs.run == 'true'
+        run: |
+          docker run --rm -v "$PWD:/src" semgrep/semgrep:1.95.0 semgrep scan --config p/default --metrics=off --json \
+            --output /src/.claudia-out/semgrep.json /src || echo "semgrep did not complete"
+
+      - name: Structure checks and findings
+        if: steps.pre.outputs.run == 'true'
+        run: python3 .claudia/review/scan.py . .claudia-out
+
+      - name: Send findings to Claudia
+        if: steps.pre.outputs.run == 'true'
+        env:
+          OIDC: "${{ steps.oidc.outputs.token }}"
+          REVIEW_ID: "${{ inputs.review_id }}"
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          python3 - <<'PY'
+          import json, os
+          r = json.load(open(".claudia-out/findings.json"))
+          body = {"review_id": os.environ.get("REVIEW_ID") or None, "trigger": os.environ["TRIGGER"], "ref": os.environ["GITHUB_REF"],
+                  "commit_sha": os.environ["GITHUB_SHA"], "run_url": os.environ["RUN_URL"], "full": True,
+                  "findings": r["findings"], "scores": r["scores"], "counts": {**r["counts"], "scanners": r["scanners"],
+                  "files_reviewed": r["files_reviewed"]}}
+          json.dump(body, open(".claudia-out/ingest.json", "w"))
+          PY
+          curl -fsS -X POST "$CLAUDIA_URL/ingest" -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' \
+            --data-binary @.claudia-out/ingest.json -o .claudia-out/report-data.json
+          python3 -c "import json;d=json.load(open('.claudia-out/report-data.json'));print('review', d['review']['id'], 'tier', d.get('tier'), 'open findings', len(d['findings']))"
+
+      - name: Build the report (Sicoru house style, PDF)
+        if: steps.pre.outputs.run == 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libreoffice-writer fonts-inter >/dev/null
+          mkdir -p ~/.fonts && curl -fsSL -o ~/.fonts/Montserrat-VF.ttf "https://raw.githubusercontent.com/google/fonts/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf" && fc-cache -f >/dev/null || true
+          npm install --no-save --no-audit --no-fund --prefix .claudia/review docx@9.5.1 >/dev/null
+          node .claudia/review/report.cjs .claudia-out/report-data.json .claudia-out/claudia-review.docx
+          soffice --headless --convert-to pdf --outdir .claudia-out .claudia-out/claudia-review.docx >/dev/null
+          ls -l .claudia-out/claudia-review.pdf
+
+      - name: Send the report to Claudia (stored, registered, emailed to the project admin)
+        if: steps.pre.outputs.run == 'true'
+        env:
+          OIDC: "${{ steps.oidc.outputs.token }}"
+          DRY_RUN: "${{ inputs.dry_run || 'false' }}"
+        run: |
+          python3 - <<'PY'
+          import base64, json, os
+          d = json.load(open(".claudia-out/report-data.json"))
+          pdf = open(".claudia-out/claudia-review.pdf", "rb").read()
+          json.dump({"review_id": d["review"]["id"], "pdf_base64": base64.b64encode(pdf).decode(),
+                     "dry_run": os.environ.get("DRY_RUN") == "true"}, open(".claudia-out/report.json", "w"))
+          PY
+          curl -fsS -X POST "$CLAUDIA_URL/report" -H "Authorization: Bearer $OIDC" -H 'Content-Type: application/json' \
+            --data-binary @.claudia-out/report.json
+
+      - name: Keep the report with this run
+        if: steps.pre.outputs.run == 'true' && always()
+        uses: actions/upload-artifact@v4
+        with: { name: claudia-review, path: ".claudia-out/claudia-review.pdf", if-no-files-found: ignore, retention-days: 30 }
